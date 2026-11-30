@@ -15,28 +15,43 @@ type checkedReader struct {
 	r   io.Reader
 }
 
+// Match the consecutive empty-read limit used by bufio.
+const maxConsecutiveEmptyReads = 100
+
 func (r checkedReader) Read(b []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
+	for i := 0; i < maxConsecutiveEmptyReads; i++ {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+		n, err := r.r.Read(b)
+		if cancel := r.ctx.Err(); cancel != nil {
+			return n, cancel
+		}
+		if n != 0 || err != nil || len(b) == 0 {
+			return n, err
+		}
 	}
-	n, err := r.r.Read(b)
-	if cancel := r.ctx.Err(); cancel != nil {
-		return n, cancel
+	return 0, io.ErrNoProgress
+}
+
+// readFull retains an error returned alongside the last requested byte.
+func (r checkedReader) readFull(b []byte) (int, error) {
+	n := 0
+	for n < len(b) {
+		k, err := r.Read(b[n:])
+		n += k
+		if err != nil {
+			return n, err
+		}
 	}
-	if n == 0 && err == nil && len(b) > 0 {
-		return 0, io.ErrNoProgress
-	}
-	return n, err
+	return n, nil
 }
 
 func readPrefix(ctx context.Context, r io.Reader) ([]byte, error) {
 	b := make([]byte, prefixSize)
-	n, err := io.ReadFull(checkedReader{ctx, r}, b)
+	n, err := (checkedReader{ctx, r}).readFull(b)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		err = nil
-	}
-	if cancel := ctx.Err(); cancel != nil {
-		return nil, cancel
+		err = io.EOF
 	}
 	return b[:n], err
 }
@@ -71,7 +86,7 @@ func DetectFormatReader(ctx context.Context, r io.Reader) (Format, error) {
 		}
 	}
 	b, err := readPrefix(ctx, r)
-	if err != nil {
+	if err != nil && err != io.EOF {
 		return Unknown, err
 	}
 	return DetectFormat(b), nil
@@ -104,7 +119,7 @@ func (s seekingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if _, err := s.r.Seek(off, io.SeekStart); err != nil {
 		return 0, err
 	}
-	return io.ReadFull(checkedReader{s.ctx, s.r}, p)
+	return (checkedReader{s.ctx, s.r}).readFull(p)
 }
 
 // Probe reads a seekable input from its beginning. Forward-only input starts
@@ -129,6 +144,9 @@ func Probe(ctx context.Context, r io.Reader) (ImageInfo, error) {
 		return probeAt(ctx, at, end)
 	}
 	header, err := readPrefix(ctx, r)
+	if err == io.EOF {
+		return ProbeBytes(ctx, header)
+	}
 	if err != nil {
 		return ImageInfo{}, err
 	}
@@ -138,9 +156,6 @@ func Probe(ctx context.Context, r io.Reader) (ImageInfo, error) {
 			return ImageInfo{}, err
 		}
 		return info, nil
-	}
-	if len(header) < prefixSize {
-		return ProbeBytes(ctx, header)
 	}
 	// Use disk to bound memory on forward-only inputs, including multi-page files.
 	f, err := os.CreateTemp("", "aspose-imaging-*")
